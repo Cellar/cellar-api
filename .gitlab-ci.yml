@@ -1,3 +1,10 @@
+# Every job runs on the wasp-ci runner of the cellar-app group (infrastructure kubernetes-gke/gitlab-runner-wasp.tf):
+# unprivileged, no docker-in-docker, so the image builds with rootless BuildKit. A job sets no tags of its own, and every
+# job and service image is pinned by digest (testing/ci/ci-build-test.sh).
+default:
+  tags:
+    - wasp-ci
+
 stages:
   - build
   - test
@@ -9,9 +16,12 @@ variables:
   APP_VERSION: 4.0.0
   IMAGE_NAME: ${CI_REGISTRY_IMAGE}
   PACKAGE_REGISTRY_URL: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic
+  ALPINE_IMAGE: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+  BUILDKIT_IMAGE: moby/buildkit:v0.34.2-rootless@sha256:c8252268760e1baba80780d63d738ef9f260fb7c7c0973c78494cb9ddd99eda1
+  SKOPEO_IMAGE: quay.io/skopeo/stable:v1.21.0@sha256:a585e4a3b8a045baa87c7f1b2f940d6d299ebede85ab3f2419d52d2264eefc93
 
 .api:
-  image: golang:1.25-bookworm
+  image: golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437
   cache:
     key:
       files:
@@ -21,22 +31,6 @@ variables:
       - .go/pkg/mod
   before_script:
     - export GOPATH=$CI_PROJECT_DIR/.go
-  tags:
-    - gitlab-org-docker
-
-.docker:
-  image: docker:latest
-  services:
-    - name: docker:dind
-      alias: docker
-
-  before_script:
-    - apk add --no-cache make
-    - docker login -u gitlab-ci-token -p $CI_JOB_TOKEN $CI_REGISTRY
-  script:
-    - make docker-build IMAGE_NAME=${IMAGE_NAME} IMAGE_TAG=${APP_VERSION}
-  after_script:
-    - docker logout $CI_REGISTRY
 
 build-binary:
   extends: .api
@@ -56,17 +50,40 @@ format-check:
 
 lint:
   extends: .api
-  image: golangci/golangci-lint:v2.15.0
+  image: golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481
   stage: build
   script:
     - golangci-lint run
 
-build-docker:
-  extends: .docker
+# The candidate cellar-api:ci-<pipeline> on every pipeline (so a branch proves its image), its digest recorded for
+# publish-docker. Only main exports the layer cache ci-cache-main, which only Maintainers may push (infrastructure
+# gitlab/container-tag-protection.tf); a branch exports to ci-cache-branch-<slug>.
+build-image:
   stage: build
+  image:
+    name: $BUILDKIT_IMAGE
+    entrypoint: [""]
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+    BUILD_ARGS: APP_VERSION=$APP_VERSION
+    DIGEST_ENV_FILE: digest.env
   script:
-    - make docker-build APP_VERSION=${APP_VERSION} IMAGE_NAME=${IMAGE_NAME} IMAGE_TAG=pipeline-${CI_PIPELINE_IID}
-    - make docker-push IMAGE_NAME=${IMAGE_NAME} IMAGE_TAG=pipeline-${CI_PIPELINE_IID}
+    - ci/build-image.sh . Dockerfile
+  artifacts:
+    reports:
+      dotenv: digest.env
+
+ci-test:
+  stage: test
+  image: $ALPINE_IMAGE
+  rules:
+    - changes: [.gitlab-ci.yml, Dockerfile, ci/**/*, testing/ci/**/*]
+  script:
+    - apk add --no-cache bash grep yq-go coreutils findutils
+    - testing/ci/ci-build-test.sh
+    - testing/ci/from-pins-test.sh
+    - testing/ci/build-image-test.sh
+    - testing/ci/promote-image-test.sh
 
 test-unit:
   extends: .api
@@ -76,9 +93,7 @@ test-unit:
 
 test-entrypoint:
   stage: test
-  image: alpine:3
-  tags:
-    - gitlab-org-docker
+  image: $ALPINE_IMAGE
   before_script:
     - apk add --no-cache bash
   script:
@@ -106,11 +121,11 @@ test-entrypoint:
     CRYPTOGRAPHY_VAULT_ENCRYPTION_TOKEN_NAME: cellar-testing
     RATE_LIMIT_ENABLED: false
   services:
-    - name: redis:8-alpine
+    - name: redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
       alias: redis
-    - name: valkey/valkey:9-alpine
+    - name: valkey/valkey:9-alpine@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742
       alias: valkey
-    - name: hashicorp/vault:1.21
+    - name: hashicorp/vault:1.21@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569
       alias: vault
   before_script:
     - export GOPATH=$CI_PROJECT_DIR/.go
@@ -142,9 +157,9 @@ test-acceptance:
 
 pages:
   stage: publish
-  image: node:alpine
+  image: node:alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
       when: manual
   before_script:
     - apk add --no-cache make
@@ -163,7 +178,7 @@ publish-binary:
     - job: build-binary
       artifacts: true
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
       when: manual
   script:
     - make publish
@@ -177,29 +192,36 @@ publish-binary:
     paths:
       - ${APP_NAME}-${APP_VERSION}-linux-amd64
 
+# The version and latest tags, on protected main only and by hand, copied from the digest build-image recorded (never
+# from the tag ci-<pipeline>, which any pipeline of the project can overwrite). A version tag already in the registry is
+# never overwritten, and then nothing is copied: bump APP_VERSION to ship an image change.
 publish-docker:
-  extends: .docker
   stage: publish
+  image:
+    name: $SKOPEO_IMAGE
+    entrypoint: [""]
+  variables:
+    SKOPEO_CREDS: "gitlab-ci-token:${CI_JOB_TOKEN}"
   needs:
-    - job: build-docker
+    - job: build-image
+      artifacts: true
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
       when: manual
   script:
-    - make docker-retag IMAGE_NAME=${IMAGE_NAME} SOURCE_TAG=pipeline-${CI_PIPELINE_IID} IMAGE_TAG=${APP_VERSION}
-    - make docker-retag IMAGE_NAME=${IMAGE_NAME} SOURCE_TAG=pipeline-${CI_PIPELINE_IID} IMAGE_TAG=latest
+    - ci/promote-image.sh "$CI_REGISTRY_IMAGE" "$DIGEST_IMAGE" "$APP_VERSION" latest
 
 release:
   stage: release
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
   needs:
     - job: publish-binary
       artifacts: true
     - job: pages
       artifacts: true
     - job: publish-docker
-  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  image: registry.gitlab.com/gitlab-org/release-cli:v0.24.0@sha256:3f52d526f48e8d10625c722fa6d6423ee82aadeae1b1aa91f07b62551d96dacf
   before_script:
     - apk add --no-cache make
   script:

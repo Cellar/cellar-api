@@ -1,4 +1,4 @@
-FROM  golang:1.25-alpine AS build
+FROM golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59 AS build
 
 WORKDIR /cellar
 
@@ -12,7 +12,7 @@ ARG APP_VERSION
 
 RUN go build -o /out/cellar -ldflags="-X main.version=${APP_VERSION}" cellar/cmd/cellar
 
-FROM alpine:3
+FROM alpine:3@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 ARG GID=9001
 ARG GROUP=cellar
