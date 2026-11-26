@@ -114,7 +114,7 @@ test-entrypoint:
     DATASTORE_REDIS_HOST: "redis"
     DATASTORE_REDIS_PORT: 6379
     DATASTORE_VALKEY_HOST: "valkey"
-    DATASTORE_VALKEY_PORT: 6379
+    DATASTORE_VALKEY_PORT: 6380
     CRYPTOGRAPHY_VAULT_ENABLED: true
     CRYPTOGRAPHY_VAULT_AUTH_MOUNT_PATH: approle
     CRYPTOGRAPHY_VAULT_ADDRESS: http://vault:8200
@@ -125,6 +125,8 @@ test-entrypoint:
       alias: redis
     - name: valkey/valkey:9-alpine@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742
       alias: valkey
+      # The services share the job pod's network (Kubernetes executor): redis has 6379.
+      command: ["valkey-server", "--port", "6380"]
     - name: hashicorp/vault:1.21@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569
       alias: vault
   before_script:

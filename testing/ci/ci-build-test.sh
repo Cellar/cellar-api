@@ -68,6 +68,11 @@ for job in publish-binary pages release; do
   it "when ${job} publishes, it should have no other rule" test "$(field ".[\"${job}\"].rules | length")" = 1
 done
 
+# On the Kubernetes executor the services share the job pod's network, so each listens on a port of its own: valkey on
+# 6380 (redis keeps 6379), and the tests reach it there.
+it "when the tests start valkey beside redis, it should listen on 6380" test "$(field '.[".api-test-depends"].services[] | select(.alias == "valkey") | .command | join(" ")')" = "valkey-server --port 6380"
+it "when the tests reach valkey, they should use port 6380" test "$(field '.[".api-test-depends"].variables.DATASTORE_VALKEY_PORT')" = 6380
+
 # Every image a job or its services run in (default.image and each job's image or image.name, services by name, hidden
 # templates included) is pinned: a digest reference itself, or a $VAR or ${VAR} whose top-level variable is one.
 image_pinned() {
